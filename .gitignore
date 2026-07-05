@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.DS_Store
+*.zip
+.venv/
+# generated run artifacts (keep the seed dataset pickle, ignore per-run outputs)
+syn_microservice/artifacts/*/
+hf_space/artifacts/*/

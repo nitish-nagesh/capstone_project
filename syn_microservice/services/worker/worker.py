@@ -580,7 +580,9 @@ def main():
             total_models = len([model_key for model_key in job.get("generators", ["gaussian_copula", "ctgan", "tvae"]) if model_key in DISPLAY_NAMES])
             set_status(run_id, "done", finished_at=time.time(), stage="done", current_model="", models_done=total_models, models_total=total_models, progress=1.0)
         except Exception as exc:
-            (out_dir / "error.txt").write_text("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+            tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+            (out_dir / "error.txt").write_text(tb)
+            print(f"[worker] run {run_id} FAILED:\n{tb}", flush=True)
             set_status(run_id, "failed", error=str(exc), finished_at=time.time(), stage="failed")
 
 

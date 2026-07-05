@@ -1,0 +1,6 @@
+**/__pycache__/
+**/*.pyc
+**/.DS_Store
+.git/
+*.zip
+docker-compose.yml

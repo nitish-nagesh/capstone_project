@@ -17,8 +17,44 @@ except Exception:
 
 API_URL = os.environ.get("API_URL", "http://api:8000")
 
-st.set_page_config(page_title="Synthetic Health Dashboard", layout="wide")
-st.title("Synthetic Health Data Dashboard (SDV + Fairness + Privacy)")
+st.set_page_config(
+    page_title="Memisis — Synthetic Health Data",
+    page_icon="🧬",
+    layout="wide",
+)
+
+st.markdown(
+    """
+    <style>
+      /* Hide Streamlit chrome for a cleaner demo surface */
+      #MainMenu, footer {visibility: hidden;}
+      /* Hero */
+      .app-hero {padding: 0.4rem 0 1.1rem 0; border-bottom: 1px solid rgba(128,128,128,0.18);
+                 margin-bottom: 1.2rem;}
+      .app-title {font-size: 2.15rem; font-weight: 800; letter-spacing: -0.5px; line-height: 1.1;}
+      .app-title .accent {color: #4a90d9;}
+      .app-sub {font-size: 1.02rem; color: #8a8f98; margin-top: 0.35rem; font-weight: 400;}
+      /* Metric cards */
+      div[data-testid="stMetric"] {
+          background: rgba(148,163,184,0.08);
+          border: 1px solid rgba(148,163,184,0.18);
+          border-radius: 12px; padding: 0.7rem 0.9rem;
+      }
+      div[data-testid="stMetricLabel"] p {font-size: 0.78rem; color: #8a8f98;}
+      /* Tighter headers */
+      h3 {margin-top: 0.6rem;}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+st.markdown(
+    "<div class='app-hero'>"
+    "<div class='app-title'><span class='accent'>Memisis</span></div>"
+    "<div class='app-sub'>Orchestrating and Evaluating Synthetic Data for Tabular Health Datasets</div>"
+    "</div>",
+    unsafe_allow_html=True,
+)
 
 
 def safe_json(resp: requests.Response):
@@ -440,6 +476,45 @@ def metric_row(label: str, value, help_text: str):
         st.write(help_text)
 
 
+def fmt3(value) -> str:
+    """Format a numeric metric to 3 decimals; 'n/a' when missing/non-numeric."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "n/a"
+    return f"{value:.3f}"
+
+
+def render_run_status(container, status: str, info: dict) -> None:
+    """Human-friendly run status (badge + progress bar) instead of a raw JSON dict."""
+    badges = {
+        "queued": ("⏳ Queued", "#b0870f"),
+        "pending": ("⏳ Pending", "#b0870f"),
+        "running": ("⚙️ Generating & evaluating…", "#4a90d9"),
+        "done": ("✅ Complete", "#2ecc71"),
+        "completed": ("✅ Complete", "#2ecc71"),
+        "failed": ("❌ Failed", "#e74c3c"),
+        "error": ("❌ Failed", "#e74c3c"),
+    }
+    label, color = badges.get(status, (f"• {status}", "#8a8f98"))
+    stage = info.get("stage") or info.get("message") or info.get("current") or ""
+    raw_pct = info.get("progress_pct", info.get("progress"))
+    try:
+        pct = float(raw_pct)
+        if pct <= 1.0:
+            pct *= 100.0
+    except (TypeError, ValueError):
+        pct = None
+
+    with container.container():
+        st.markdown(
+            f"<span style='background:{color};color:#fff;padding:3px 12px;"
+            f"border-radius:999px;font-size:0.85rem;font-weight:600'>{label}</span>"
+            + (f"&nbsp;&nbsp;<span style='color:#8a8f98'>{stage}</span>" if stage else ""),
+            unsafe_allow_html=True,
+        )
+        if status in ("running", "queued", "pending") and pct is not None:
+            st.progress(min(max(pct / 100.0, 0.0), 1.0))
+
+
 def ranking_proxy(rows_df: pd.DataFrame) -> pd.DataFrame:
     if rows_df.empty or "quality_score" not in rows_df or "tstr_auc" not in rows_df:
         return pd.DataFrame()
@@ -452,40 +527,34 @@ def ranking_proxy(rows_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def show_evaluate_tab(run_id: str, model_name: str, model_payload: dict, full_payload: dict, rows_df: pd.DataFrame, manifest: dict | None):
-    reports = model_payload.get("reports", {})
-    utility = model_payload.get("utility", {})
-    privacy = model_payload.get("privacy", {})
-    fairness = model_payload.get("fairness", {})
+    reports = model_payload.get("reports") or {}
+    utility = model_payload.get("utility") or {}
+    privacy = model_payload.get("privacy") or {}
+    fairness = model_payload.get("fairness") or {}
 
     st.markdown("## Evaluate")
     st.markdown("### Quality and privacy metrics")
     st.write("Quality metrics show how faithfully the synthetic data matches the original data. Privacy metrics show how easy it is to recover or detect information from the original data using the synthetic sample.")
 
-    metric_row(
-        "SDMetrics quality score",
-        f"{reports.get('quality_score', 'n/a')}",
-        "Higher is better. This is the overall fidelity score from the SDMetrics quality report. A value closer to 1 means the synthetic table matches the real table more closely.",
-    )
-    metric_row(
-        "Diagnostic score",
-        f"{reports.get('diagnostic_score', 'n/a')}",
-        "Higher is better. This checks whether the synthetic data is structurally valid for the schema and data types.",
-    )
-    metric_row(
-        "Exact duplicate rate",
-        f"{privacy.get('exact_duplicate_rate', 'n/a')}",
-        "Lower is better. This is the fraction of sampled synthetic rows that exactly match sampled real training rows.",
-    )
-    metric_row(
-        "Nearest-neighbor leakage rate",
-        f"{privacy.get('nn_leakage_rate', 'n/a')}",
-        "Lower is better. This estimates how often synthetic rows fall unusually close to training rows compared with held-out real rows.",
-    )
-    metric_row(
-        "Membership inference AUC",
-        f"{privacy.get('mia_auc', 'n/a')}",
-        "Closer to 0.5 is better. A value far above 0.5 suggests training rows may be easier to distinguish from held-out rows using distance to the synthetic data.",
-    )
+    st.markdown("**Fidelity**")
+    q_cols = st.columns(2)
+    q_cols[0].metric("SDMetrics quality ↑", fmt3(reports.get("quality_score")))
+    q_cols[1].metric("Diagnostic score ↑", fmt3(reports.get("diagnostic_score")))
+
+    st.markdown("**Privacy**")
+    p_cols = st.columns(3)
+    p_cols[0].metric("Exact duplicate rate ↓", fmt3(privacy.get("exact_duplicate_rate")))
+    p_cols[1].metric("NN leakage rate ↓", fmt3(privacy.get("nn_leakage_rate")))
+    p_cols[2].metric("Membership inference AUC →0.5", fmt3(privacy.get("mia_auc")))
+
+    with st.expander("What these metrics mean"):
+        st.markdown(
+            "- **SDMetrics quality** (↑, →1): overall fidelity — how closely the synthetic table matches the real one.\n"
+            "- **Diagnostic score** (↑): whether the synthetic data is structurally valid for the schema and data types.\n"
+            "- **Exact duplicate rate** (↓): fraction of synthetic rows that exactly match real training rows.\n"
+            "- **NN leakage rate** (↓): how often synthetic rows fall unusually close to training rows vs. held-out real rows.\n"
+            "- **Membership inference AUC** (→0.5): far above 0.5 means training rows are easier to distinguish — a privacy risk."
+        )
 
     st.markdown("### Downstream performance metrics")
     with st.expander("Downstream performance metrics: guide", expanded=True):
@@ -577,10 +646,10 @@ def show_synthetic_data_tab(run_id: str, model_name: str, model_payload: dict):
 
 
 def overview_cards(model_payload: dict):
-    reports = model_payload.get("reports", {})
-    utility = model_payload.get("utility", {}).get("tstr", {})
-    fairness = model_payload.get("fairness", {})
-    privacy = model_payload.get("privacy", {})
+    reports = model_payload.get("reports") or {}
+    utility = (model_payload.get("utility") or {}).get("tstr", {}) or {}
+    fairness = model_payload.get("fairness") or {}
+    privacy = model_payload.get("privacy") or {}
 
     cols = st.columns(5)
     cols[0].metric("Quality", f"{reports.get('quality_score', 0):.3f}" if reports.get('quality_score') is not None else "n/a")
@@ -628,8 +697,13 @@ def show_result_ui(run_id: str, full: dict, rows_df: pd.DataFrame):
 
     with overview_tab:
         overview_cards(model_payload)
-        st.markdown("### Model summary")
-        st.json(model_payload)
+        st.caption(
+            "**Quality** & **Diagnostic** measure statistical fidelity · "
+            "**TSTR AUC** measures downstream usefulness (train-synthetic, test-real) · "
+            "**DP max** measures the fairness gap across groups (lower is better) · "
+            "**MIA AUC** measures privacy risk (closer to 0.5 is better)."
+        )
+        st.caption("Full machine-readable metrics are in the **Raw JSON** tab.")
 
     with data_tab:
         show_synthetic_data_tab(run_id, chosen, model_payload)
@@ -663,38 +737,9 @@ for k, v in DEFAULTS.items():
         st.session_state[k] = v
 
 with st.sidebar:
-    st.header("LLM Copilot")
-
-    llm_goal = st.text_area(
-        "Describe what you want",
-        placeholder="Example: fast privacy-focued run with all 3 generators"
-    )
-
-    if st.button("Suggest config"):
-        try:
-            resp = requests.post(
-                f"{API_URL}/llm/plan",
-                json={"user_goal" : llm_goal},
-                timeout=120,
-            )
-            resp.raise_for_status()
-            plan = resp.json()["plan"]
-
-            st.session_state["dataset"] = plan["dataset"]
-            st.session_state["generators"] = plan["generators"]
-            st.session_state["num_rows"] = int(plan["num_rows"])
-            st.session_state["subset_rows"] = int(plan["subset_rows"])
-            st.session_state["pair_metric_rows"] = int(plan["pair_metric_rows"])
-            st.session_state["privacy_max_n"] = int(plan["privacy_max_n"])
-            st.session_state["privacy_percentile"] = float(plan["privacy_percentile"])
-            st.session_state["save_plots"] = bool(plan["save_plots"])
-
-            st.success("Suggested config applied.")
-        except Exception as e:
-            st.error(f"Couldn't get plan: {e}")
-
-    st.divider()
-    st.header("Run Config")
+    # ── Generate: settings that shape the synthetic data itself ──────────────
+    st.header("Generate")
+    st.caption("These settings change the **synthetic data** that gets produced.")
 
     st.text_input(
         "Dataset name",
@@ -715,29 +760,47 @@ with st.sidebar:
         key="num_rows",
     )
 
-    st.subheader("Speed knobs")
+    st.divider()
+
+    # ── Testing: how the generated data is evaluated (not what's generated) ───
+    st.header("Testing")
+    st.caption(
+        "How thoroughly the generated data is **evaluated**. These control the "
+        "precision, strictness, and speed of the metrics — they do **not** change "
+        "the synthetic data itself."
+    )
+    with st.expander("What these settings do"):
+        st.markdown(
+            "- **Reference rows** — how many real rows to compare against for fidelity, "
+            "privacy, fairness, and the real→real baseline. Higher = more stable metrics, "
+            "slower. `0` = full training split.\n"
+            "- **Fidelity pair-trend sample** — rows used for the SDMetrics column-pair-trend "
+            "score. Higher = more accurate, slower.\n"
+            "- **Privacy sample** — rows used for the duplicate / nearest-neighbor / "
+            "membership-inference checks (distance-based, ~O(n²)). Higher = more thorough, slower.\n"
+            "- **Leakage strictness (percentile)** — how close a synthetic row must be to a "
+            "real one to count as leakage. Lower = stricter (only near-duplicates), higher = looser."
+        )
 
     st.number_input(
-        "Subset rows (real_train)",
+        "Reference rows (real comparison set)",
         min_value=0,
         max_value=10000,
         step=1000,
         key="subset_rows",
-        help="0 = use full training split",
+        help="0 = use the full training split",
     )
 
     st.number_input(
-        "Pair metric subsample rows",
+        "Fidelity pair-trend sample rows",
         min_value=500,
         max_value=20000,
         step=500,
         key="pair_metric_rows",
     )
 
-    st.subheader("Privacy knobs")
-
     st.number_input(
-        "privacy sample size",
+        "Privacy sample rows",
         min_value=500,
         max_value=20000,
         step=500,
@@ -745,11 +808,12 @@ with st.sidebar:
     )
 
     st.slider(
-        "NN leakage percentile",
+        "Leakage strictness (NN percentile)",
         min_value=0.1,
         max_value=10.0,
         step=0.1,
         key="privacy_percentile",
+        help="Lower = stricter privacy test (fewer rows flagged); higher = looser.",
     )
 
     st.checkbox(
@@ -781,12 +845,56 @@ with st.sidebar:
             st.error(f"Couldn't start run: {e}")
 
 
+def render_results_chat(run_id: str, model_name: str | None) -> None:
+    """Conversational Q&A about a completed run's metrics (calls /llm/ask)."""
+    st.divider()
+    st.markdown("### 💬 Ask about these results")
+    st.caption(
+        "Ask the copilot to interpret the metrics above — e.g. *\"Which generator is "
+        "safest?\"*, *\"Is the fidelity good?\"*, *\"Explain the fairness numbers.\"* "
+        "Fidelity/validity metrics are explained using the official "
+        "[SDMetrics documentation](https://docs.sdv.dev/sdmetrics)."
+    )
+
+    hist_key = f"ask_history::{run_id}"
+    history = st.session_state.setdefault(hist_key, [])
+
+    for _m in history:
+        with st.chat_message(_m["role"]):
+            st.markdown(_m["content"])
+
+    _q = st.chat_input("Ask about the results…", key=f"ask_input::{run_id}")
+    if _q:
+        history.append({"role": "user", "content": _q})
+        with st.chat_message("user"):
+            st.markdown(_q)
+        with st.chat_message("assistant"):
+            with st.spinner("Interpreting the metrics…"):
+                try:
+                    resp = requests.post(
+                        f"{API_URL}/llm/ask",
+                        json={
+                            "run_id": run_id,
+                            "question": _q,
+                            "model_name": model_name,
+                            "history": history[:-1],
+                        },
+                        timeout=180,
+                    )
+                    resp.raise_for_status()
+                    _answer = resp.json()["text"]
+                except Exception as _exc:
+                    _answer = f"Sorry, I couldn't answer that: {_exc}"
+            st.markdown(_answer)
+        history.append({"role": "assistant", "content": _answer})
+
+
 run_id = st.session_state.get("run_id")
 if not run_id:
-    st.info("Click **Run Experiment** to start a job.")
+    st.info("Set the knobs in the sidebar and click **Run Experiment** to generate data.")
     st.stop()
 
-st.subheader(f"Run: {run_id}")
+st.caption(f"Run ID: {run_id}")
 status_box = st.empty()
 
 for _ in range(180):
@@ -796,10 +904,21 @@ for _ in range(180):
         break
 
     status = info.get("status", "unknown")
-    status_box.write({"status": status, **{key: info[key] for key in info if key != "job_json"}})
+    render_run_status(status_box, status, info)
 
     if status == "failed":
-        st.error("Run failed. Check artifacts/<run_id>/error.txt")
+        st.error(f"Run failed: {info.get('error', 'unknown error')}")
+        try:
+            _tb = requests.get(
+                f"{API_URL}/runs/{run_id}/artifact",
+                params={"path": "error.txt"},
+                timeout=15,
+            )
+            if _tb.status_code == 200 and _tb.text.strip():
+                with st.expander("Full error traceback"):
+                    st.code(_tb.text, language="text")
+        except Exception:
+            pass
         break
 
     if status == "done":
@@ -833,10 +952,9 @@ for _ in range(180):
             df = pd.DataFrame()
             st.warning("No rows in results payload.")
 
-        st.markdown("### Baseline (Real → Real)")
-        st.json(full.get("baseline", {}))
         st.markdown("### Results Explorer")
         show_result_ui(run_id, full, df)
+        render_results_chat(run_id, None)
         break
 
     time.sleep(1)

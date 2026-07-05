@@ -23,6 +23,39 @@ SENSITIVE_COLUMNS = ["race", "gender"]
 redis = Redis.from_url(REDIS_URL, decode_responses=True)
 app = FastAPI(title="Synthetic Data API")
 
+# Metric definitions grounded in the official SDMetrics documentation
+# (https://docs.sdv.dev/sdmetrics). Used to ground the results-explanation chat so
+# the LLM explains metrics correctly instead of guessing.
+METRIC_GLOSSARY = """\
+FIDELITY — SDMetrics Quality Report (source: docs.sdv.dev/sdmetrics). Scores 0..1, higher is better:
+- quality_score: overall fidelity; a 0..1 summary of how well the synthetic data captures the mathematical
+  properties of the real data. It is the average of Column Shapes and Column Pair Trends.
+- Column Shapes: whether each individual column's distribution matches the real data (KSComplement for
+  numerical columns, TVComplement for categorical columns).
+- Column Pair Trends: whether relationships between pairs of columns are preserved (Correlation Similarity
+  for numerical pairs, Contingency Similarity for categorical pairs).
+
+VALIDITY — SDMetrics Diagnostic Report (source: docs.sdv.dev/sdmetrics). Scores 0..1, should be ~1.0:
+- diagnostic_score: basic sanity checks; the average of Data Validity and Data Structure. Well-formed
+  synthetic data should score at or very near 1.0.
+- Data Validity: whether columns follow expected formats/constraints (KeyUniqueness, BoundaryAdherence,
+  CategoryAdherence).
+- Data Structure: whether the synthetic table keeps the correct columns and overall organization.
+
+DOWNSTREAM UTILITY (train-on-synthetic, test-on-real):
+- TSTR_AUC: AUC of a model trained on synthetic data and tested on real held-out data; higher means the
+  synthetic data preserves more predictive signal. The real->real baseline AUC is the ceiling to compare against.
+
+FAIRNESS (fairlearn):
+- fairness_dp_max: the largest demographic-parity difference across protected groups; lower is fairer
+  (0 = identical selection rates across groups).
+
+PRIVACY (lower is safer unless noted):
+- exact_duplicate_rate: fraction of synthetic rows that exactly match real training rows.
+- nn_leakage_rate: how often synthetic rows fall unusually close to training rows vs held-out real rows.
+- mia_auc: membership-inference AUC; ~0.5 means training rows are indistinguishable (safe), values well
+  above 0.5 indicate privacy leakage."""
+
 
 class PlanRequest(BaseModel):
     user_goal : str = Field(..., description="User goal for the plan")
@@ -40,6 +73,37 @@ class RunPlan(BaseModel):
 class ExplainRequest(BaseModel):
     run_id : str
     model_name : str
+
+class AskRequest(BaseModel):
+    run_id : str
+    question : str
+    model_name : str | None = None
+    history : list[dict] = Field(default_factory=list)
+
+class AgentEvalRequest(BaseModel):
+    run_id : str
+    goal : str
+
+AGENT_DECISION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "goal_met": {"type": "boolean"},
+        "best_generator": {"type": "string"},
+        "assessment": {"type": "string"},
+        "next_action": {"type": "string", "enum": ["accept", "refine"]},
+        "suggested_change": {
+            "type": "object",
+            "properties": {
+                "generators": {"type": "array", "items": {"type": "string"}},
+                "num_rows": {"type": "integer"},
+                "subset_rows": {"type": "integer"},
+                "privacy_percentile": {"type": "number"},
+            },
+        },
+        "reasoning": {"type": "string"},
+    },
+    "required": ["goal_met", "assessment", "next_action", "reasoning"],
+}
 
 PLAN_SCHEMA = {
     "type": "object",
@@ -325,3 +389,94 @@ def llm_explain(req : ExplainRequest) -> dict:
     return {
         "text" : text
     }
+
+
+def _compact_metrics(results: dict) -> str:
+    """A small, LLM-friendly summary of a run's results (not the full JSON)."""
+    full = results.get("full", {}) or {}
+    lines: list[str] = []
+
+    baseline = (full.get("baseline") or {}).get("utility_real_to_real") or {}
+    if baseline:
+        lines.append(
+            "Baseline (real->real): "
+            f"AUC={baseline.get('auc')}, F1={baseline.get('f1')}, ACC={baseline.get('acc')}"
+        )
+
+    for name, mp in (full.get("models") or {}).items():
+        mp = mp or {}
+        reports = mp.get("reports") or {}
+        tstr = (mp.get("utility") or {}).get("tstr") or {}
+        fairness = mp.get("fairness") or {}
+        privacy = mp.get("privacy") or {}
+        lines.append(
+            f"{name}: quality={reports.get('quality_score')}, "
+            f"diagnostic={reports.get('diagnostic_score')}, "
+            f"TSTR_AUC={tstr.get('auc')}, "
+            f"fairness_dp_max={fairness.get('dp_max')}, "
+            f"exact_dup={privacy.get('exact_duplicate_rate')}, "
+            f"nn_leakage={privacy.get('nn_leakage_rate')}, "
+            f"mia_auc={privacy.get('mia_auc')}"
+        )
+    return "\n".join(lines) if lines else "No metrics available for this run."
+
+
+@app.post("/llm/ask")
+def llm_ask(req : AskRequest) -> dict:
+    """Conversational Q&A grounded in a completed run's metrics."""
+    results = load_results(req.run_id)
+    context = _compact_metrics(results)
+
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are a careful research assistant helping interpret synthetic-data "
+                "evaluation results for tabular health data. Answer ONLY using the metrics "
+                "provided below; never invent numbers. If a value is missing, say so. "
+                "Be concise and explain what the numbers mean in plain language. When you "
+                "reference a fidelity or validity metric, use the official SDMetrics "
+                "definitions below and you may cite the SDMetrics docs (docs.sdv.dev/sdmetrics).\n\n"
+                f"METRIC DEFINITIONS:\n{METRIC_GLOSSARY}\n\n"
+                f"RESULTS FOR RUN {req.run_id}:\n{context}"
+            ),
+        },
+    ]
+    for turn in req.history[-6:]:
+        role = turn.get("role")
+        content = turn.get("content")
+        if role in ("user", "assistant") and content:
+            messages.append({"role": role, "content": content})
+    messages.append({"role": "user", "content": req.question})
+
+    text = ollama_chat(messages, temperature=0.2)
+    return {"text": text}
+
+
+@app.post("/agent/evaluate")
+def agent_evaluate(req : AgentEvalRequest) -> dict:
+    """Agent brain: judge a completed run against the goal and decide the next action."""
+    results = load_results(req.run_id)
+    context = _compact_metrics(results)
+
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are an autonomous synthetic-data agent. You are given a user GOAL and the "
+                "METRICS from a completed generation run. Decide whether the goal is met, using "
+                "ONLY the provided numbers and the metric definitions. If the goal is NOT met, "
+                "choose next_action='refine' and propose ONE concrete config change to try next "
+                "(adjust 'generators', 'num_rows', 'subset_rows', or 'privacy_percentile'). "
+                "If the goal IS met, choose next_action='accept' and leave suggested_change empty. "
+                "Name the best_generator by its metrics. Be decisive and concise.\n\n"
+                f"METRIC DEFINITIONS:\n{METRIC_GLOSSARY}\n\n"
+                f"GOAL: {req.goal}\n\n"
+                f"RESULTS FOR RUN {req.run_id}:\n{context}"
+            ),
+        },
+        {"role": "user", "content": "Evaluate the run against the goal and decide the next action."},
+    ]
+
+    decision = ollama_json(messages, AGENT_DECISION_SCHEMA, temperature=0.1)
+    return decision
